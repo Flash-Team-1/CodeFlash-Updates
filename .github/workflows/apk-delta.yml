@@ -1,0 +1,93 @@
+# Builds an APK delta between the previous release and a new one, uploads it to the new GitHub release,
+# and records it in Supabase so installed builds can download only the patch.
+# Secrets needed: SUPABASE_URL (https://<project>.supabase.co) and SUPABASE_SERVICE_ROLE_KEY.
+name: apk-delta
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "versionCode of the NEW build (its row in store_app_releases must exist)"
+        required: true
+        default: "160"
+      tag:
+        description: "GitHub release tag that holds the new APK, e.g. v3.51.0"
+        required: true
+        default: "v3.50.0"
+
+permissions:
+  contents: write
+
+jobs:
+  delta:
+    runs-on: ubuntu-latest
+    env:
+      SB: ${{ secrets.SUPABASE_URL }}
+      KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+      NEW: ${{ inputs.version_code }}
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Read the new and previous rows
+        run: |
+          set -euo pipefail
+          H=(-H "apikey: $KEY" -H "Authorization: Bearer $KEY")
+          curl -fsS "${H[@]}" "$SB/rest/v1/store_app_releases?version_code=eq.$NEW&select=version_code,download_url" > new.json
+          curl -fsS "${H[@]}" "$SB/rest/v1/store_app_releases?version_code=lt.$NEW&select=version_code,download_url&order=version_code.desc&limit=1" > prev.json
+          python3 - <<'PY'
+          import json
+          new = json.load(open("new.json"))
+          prev = json.load(open("prev.json"))
+          assert new, "no row for the new version_code"
+          assert prev, "no earlier release to build a delta from"
+          open("new_url.txt", "w").write(new[0]["download_url"])
+          open("prev_url.txt", "w").write(prev[0]["download_url"])
+          open("prev_code.txt", "w").write(str(prev[0]["version_code"]))
+          PY
+
+      - name: Download both APKs
+        run: |
+          set -euo pipefail
+          curl -fsSL -o old.apk "$(cat prev_url.txt)"
+          curl -fsSL -o new.apk "$(cat new_url.txt)"
+
+      - name: Build the delta and check it
+        run: |
+          set -euo pipefail
+          python3 tools/apk-delta/make_delta.py old.apk new.apk delta.bin
+          python3 tools/apk-delta/apply_delta.py old.apk delta.bin rebuilt.apk
+          cmp new.apk rebuilt.apk
+          mv delta.bin "delta-$(cat prev_code.txt)-to-$NEW.bin"
+
+      - name: Upload the delta to the release and record it
+        run: |
+          set -euo pipefail
+          DELTA="delta-$(cat prev_code.txt)-to-$NEW.bin"
+          gh release upload "$TAG" "$DELTA" --clobber
+          python3 - "$DELTA" <<'PY'
+          import hashlib, json, os, sys, urllib.request
+          delta = sys.argv[1]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          new_sha = hashlib.sha256(open("new.apk", "rb").read()).hexdigest()
+          body = json.dumps({
+              "base_version_code": int(open("prev_code.txt").read()),
+              "delta_url": f"https://github.com/{repo}/releases/download/{tag}/{delta}",
+              "delta_size": os.path.getsize(delta),
+              "full_sha256": new_sha,
+              "full_size": os.path.getsize("new.apk"),
+          }).encode()
+          req = urllib.request.Request(
+              f"{os.environ['SB']}/rest/v1/store_app_releases?version_code=eq.{os.environ['NEW']}",
+              data=body, method="PATCH",
+              headers={"apikey": os.environ["KEY"], "Authorization": "Bearer " + os.environ["KEY"],
+                       "Content-Type": "application/json", "Prefer": "return=minimal"})
+          urllib.request.urlopen(req).read()
+          print("recorded", delta, new_sha)
+          PY
